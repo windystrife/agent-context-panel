@@ -22,11 +22,22 @@ import argparse
 import json
 import os
 import re
+import errno
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_CONTEXT = 128000
+
+# A WSL drive mount (/mnt/h, /mnt/c) can die under a running distro: every read
+# then fails with EIO, while a fresh mount of the same drive works. Seen
+# 2026-11-30. Every reader here swallows OSError, so a dead mount used to look
+# exactly like "no usage records yet". Only EIO counts: that is what was seen,
+# and it is the one error a distro restart is known to cure.
+DEAD_MOUNT_ERRNOS = {errno.EIO}
+DEAD_CHECKS_BEFORE_EXIT = 3     # consecutive failing checks, about 2 s apart
+EXIT_MOUNT_DEAD = 75            # EX_TEMPFAIL; autostart-monitor.ps1 restarts the distro on it
 
 
 def win_homes():
@@ -330,14 +341,47 @@ class Monitor:
         except OSError:
             pass          # the app may be mid-update; try again next tick
 
+    def check_paths(self):
+        """Can the directories this monitor depends on still be listed?
+
+        Returns (error text or None, dead) where dead means a mount answered
+        with an errno in DEAD_MOUNT_ERRNOS. A missing directory is reported
+        but is not "dead": restarting WSL would not bring it back.
+        """
+        paths = [self.qwen_dir]
+        if self.publish_path:
+            paths.append(os.path.dirname(self.publish_path))
+        errors, dead = [], False
+        for p in paths:
+            try:
+                os.listdir(p)
+            except OSError as e:
+                errors.append(f"{p}: {e.strerror or e}")
+                dead = dead or e.errno in DEAD_MOUNT_ERRNOS
+        return ("; ".join(errors) or None), dead
+
     def loop(self, interval=2.0):
+        dead_checks = 0
         while True:
+            err, dead = self.check_paths()
+            dead_checks = dead_checks + 1 if dead else 0
+            if dead_checks >= DEAD_CHECKS_BEFORE_EXIT:
+                # Serving on would only show an empty dashboard. Exit with a
+                # code the launcher reads as "restart the distro".
+                print(f"qwen-monitor: {err} ({dead_checks} checks in a row).\n"
+                      f"  The WSL drive mount is dead; a new wsl session joins the same\n"
+                      f"  dead mount. Restart the distro (wsl --terminate <name>).\n"
+                      f"  Exiting with {EXIT_MOUNT_DEAD}.", file=sys.stderr, flush=True)
+                os._exit(EXIT_MOUNT_DEAD)
             try:
                 self.refresh()
                 self.publish()
             except Exception as e:                      # never die on bad data
                 with self.lock:
                     self.snap = dict(self.snap, error=f"{type(e).__name__}: {e}")
+            if err:
+                with self.lock:
+                    self.snap = dict(self.snap, error=err)
             time.sleep(interval)
 
     def get(self):
@@ -469,7 +513,13 @@ function render(s){
   const list=s.sessions||[];
   const cur=list.find(x=>x.session===sel) || list[0];
   const p=document.getElementById("panel");
-  if(!cur){ p.innerHTML='<div class="label">No usage records yet.</div>'; return; }
+  if(!cur){
+    // textContent, not innerHTML: the error carries file paths, which may contain "&" or "<".
+    p.innerHTML='<div class="label"></div>';
+    p.firstChild.textContent = s.error ? "Cannot read Qwen data: " + s.error : "No usage records yet.";
+    if(s.error) p.firstChild.style.color = "var(--bad)";
+    return;
+  }
   p.innerHTML=`
    <div class="row">
      ${ring(cur.context_pct)}

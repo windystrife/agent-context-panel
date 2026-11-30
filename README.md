@@ -84,6 +84,20 @@ one-shot: the monitor lives in WSL, and WSL can be shut down under it mid-sessio
 Killing the monitor on purpose brought it back 12.8 s later. Restarts are logged
 to `%LOCALAPPDATA%\qwen-ctx-monitor.log`.
 
+**Dead drive mount.** WSL's drive mounts (`/mnt/c`, `/mnt/h`, …) can die while
+the distro keeps running: every read then fails with `Input/output error`, while
+a fresh mount of the same drive still works. The monitor used to show this as
+"No usage records yet", and restarting it did not help, because a new `wsl`
+session joins the same dead mount. Now the monitor lists its data folder and its
+publish folder every tick; after three `EIO`s in a row (about 6 s) it exits with
+code 75, and the launcher answers with `wsl --terminate <distro>`, which brings
+the mounts back (the manual fix took the monitor from 0 to 23 438 requests in
+14 s). The launcher will not do that while any other `wsl.exe` is running — a
+terminal, VS Code Remote-WSL, a build would die with the distro — and not more
+than once per 10 minutes; it logs why it held back. Other read errors, such as
+a missing folder, are shown on the dashboard instead of "No usage records yet"
+and do not restart anything.
+
 The panel is injected **inline** because the app's CSP is
 `script-src 'self' 'unsafe-inline' …` while a separate file under a `file:`/`app:`
 origin is not reliably `'self'`. It renders inside a Shadow DOM, so no styles
